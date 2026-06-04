@@ -4,7 +4,7 @@
     "kind": "replay",
     "path": "recording_5m.jt16.jsonl.gz",
     "speed": 1.0,
-    "loop_replay": true,
+    "loop_replay": false,
     "serial_port": "/dev/ttyUSB0",
     "baud": 3000000
   },
