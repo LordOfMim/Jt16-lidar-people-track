@@ -1,0 +1,19 @@
+[Unit]
+Description=JT16 Lidar People Counter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/jt16-counter.env
+WorkingDirectory=/opt/jt16-counter
+ExecStart=/opt/jt16-counter/bin/jt16-counter serve --config ${JT16_COUNTER_CONFIG}
+Restart=on-failure
+RestartSec=2
+User=jt16
+Group=jt16
+SupplementaryGroups=dialout
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

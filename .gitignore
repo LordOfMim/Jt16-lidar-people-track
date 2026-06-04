@@ -1,0 +1,23 @@
+.venv/
+target/
+.cargo/
+.rustup/
+node_modules/
+dist/
+__pycache__/
+*.py[cod]
+
+# Local/generated lidar data. Keep curated .jt16.jsonl.gz recordings checked in
+# or copied alongside the scripts when needed.
+*.bin
+*.csv
+*.las
+*.jsonl
+
+# Editor/OS noise.
+.*.swp
+.DS_Store
+
+# Local runtime state.
+state/
+config/local*.json
