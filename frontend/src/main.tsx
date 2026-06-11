@@ -172,24 +172,35 @@ function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let configLoaded = false;
+    let lastStatusText = "";
 
     async function poll() {
+      // Abort hung requests so one stalled fetch can never stop live updates.
+      const controller = new AbortController();
+      const abortTimer = window.setTimeout(() => controller.abort(), 4000);
       try {
-        const [statusRes, configRes] = await Promise.all([
-          fetch("/api/status"),
-          config ? Promise.resolve(null) : fetch("/api/config"),
-        ]);
+        const statusRes = await fetch("/api/status", { signal: controller.signal });
         if (!cancelled && statusRes.ok) {
-          setSnapshot(await statusRes.json());
+          const text = await statusRes.text();
+          if (text !== lastStatusText) {
+            lastStatusText = text;
+            setSnapshot(JSON.parse(text));
+          }
         }
-        if (!cancelled && configRes && configRes.ok) {
-          const nextConfig = await configRes.json();
-          setConfig(nextConfig);
-          setConfigText(JSON.stringify(nextConfig, null, 2));
+        if (!configLoaded) {
+          const configRes = await fetch("/api/config", { signal: controller.signal });
+          if (!cancelled && configRes.ok) {
+            const nextConfig = await configRes.json();
+            configLoaded = true;
+            setConfig(nextConfig);
+            setConfigText(JSON.stringify(nextConfig, null, 2));
+          }
         }
       } catch {
         if (!cancelled) setNotice("Backend connection lost");
       } finally {
+        window.clearTimeout(abortTimer);
         if (!cancelled) window.setTimeout(poll, 250);
       }
     }
@@ -198,7 +209,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [config]);
+  }, []);
 
   async function captureMask() {
     const res = await fetch("/api/mask/capture", { method: "POST" });

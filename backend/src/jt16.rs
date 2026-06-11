@@ -64,27 +64,33 @@ pub fn parse_point_packet(packet: &[u8], min_distance_m: f32) -> Vec<LidarPoint>
 
 pub fn scan_raw_point_packets(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
+    let mut cursor = 0;
+
+    // Consume via a cursor and drain once at the end: draining per packet
+    // memmoves the rest of the buffer thousands of times per second.
     loop {
-        let Some(idx) = find_preheader(buf) else {
-            if buf.len() > 16 {
-                let keep_from = buf.len() - 16;
-                buf.drain(..keep_from);
+        match find_preheader(&buf[cursor..]) {
+            Some(rel_idx) => {
+                let idx = cursor + rel_idx;
+                if buf.len() - idx < POINT_PACKET_LEN {
+                    // Partial packet: keep it for the next read.
+                    cursor = idx;
+                    break;
+                }
+                packets.push(buf[idx..idx + POINT_PACKET_LEN].to_vec());
+                cursor = idx + POINT_PACKET_LEN;
             }
-            break;
-        };
-
-        if idx > 0 {
-            buf.drain(..idx);
+            None => {
+                // Keep only a tail that could still hold a split preheader.
+                cursor = cursor.max(buf.len().saturating_sub(POINT_PREHEADER.len() - 1));
+                break;
+            }
         }
-
-        if buf.len() < POINT_PACKET_LEN {
-            break;
-        }
-
-        let packet: Vec<u8> = buf.drain(..POINT_PACKET_LEN).collect();
-        packets.push(packet);
     }
 
+    if cursor > 0 {
+        buf.drain(..cursor);
+    }
     packets
 }
 
@@ -110,5 +116,57 @@ mod tests {
     #[test]
     fn rejects_invalid_packet() {
         assert!(parse_point_packet(&[0; POINT_PACKET_LEN], 0.2).is_empty());
+    }
+
+    fn raw_packet() -> Vec<u8> {
+        let mut packet = vec![0_u8; POINT_PACKET_LEN];
+        packet[..6].copy_from_slice(&POINT_PREHEADER);
+        packet
+    }
+
+    #[test]
+    fn scan_extracts_packets_and_discards_garbage() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        buf.extend_from_slice(&raw_packet());
+        buf.extend_from_slice(&[0x11, 0x22]);
+        buf.extend_from_slice(&raw_packet());
+
+        let packets = scan_raw_point_packets(&mut buf);
+
+        assert_eq!(packets.len(), 2);
+        assert!(packets.iter().all(|packet| packet.len() == POINT_PACKET_LEN));
+        assert!(buf.len() < POINT_PREHEADER.len());
+    }
+
+    #[test]
+    fn scan_keeps_partial_packet_across_reads() {
+        let full = raw_packet();
+        let mut buf = full[..40].to_vec();
+
+        assert!(scan_raw_point_packets(&mut buf).is_empty());
+        assert_eq!(buf.len(), 40);
+
+        buf.extend_from_slice(&full[40..]);
+        let packets = scan_raw_point_packets(&mut buf);
+
+        assert_eq!(packets.len(), 1);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn scan_keeps_split_preheader_tail() {
+        let mut buf = vec![0_u8; 100];
+        buf.extend_from_slice(&POINT_PREHEADER[..4]);
+
+        assert!(scan_raw_point_packets(&mut buf).is_empty());
+        assert!(buf.len() < POINT_PREHEADER.len());
+        assert!(buf.ends_with(&POINT_PREHEADER[..4]));
+
+        buf.extend_from_slice(&raw_packet()[4..]);
+        let packets = scan_raw_point_packets(&mut buf);
+
+        assert_eq!(packets.len(), 1);
+        assert!(buf.is_empty());
     }
 }

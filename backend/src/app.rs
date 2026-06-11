@@ -185,16 +185,26 @@ impl AppState {
         }
     }
 
+    /// Transient source status (e.g. serial reconnecting) that does not end the
+    /// source: shown like an error in the UI but cleared on recovery.
+    pub fn set_source_note_if_current(&self, generation: u64, note: Option<String>) {
+        if self.source_is_current(generation) {
+            self.runtime.write().expect("runtime lock").source_error = note;
+        }
+    }
+
     pub fn ingest_points(&self, points: Vec<LidarPoint>, packet_count: u64, now_ms: u64) {
-        let cfg = self.config.read().expect("config lock").clone();
+        // Clone only the sensor section: the full config carries the room
+        // snapshot and mask cells, which is far too heavy to copy per frame.
+        let sensor = self.config.read().expect("config lock").sensor.clone();
         let decoded_point_count = points.len() as u64;
         let filtered: Vec<LidarPoint> = points
             .into_iter()
             .filter(|point| {
-                point.distance_m >= cfg.sensor.min_distance_m
-                    && point.distance_m <= cfg.sensor.max_distance_m
-                    && point.z >= cfg.sensor.min_z_m
-                    && point.z <= cfg.sensor.max_z_m
+                point.distance_m >= sensor.min_distance_m
+                    && point.distance_m <= sensor.max_distance_m
+                    && point.z >= sensor.min_z_m
+                    && point.z <= sensor.max_z_m
             })
             .collect();
 
@@ -226,12 +236,14 @@ impl AppState {
             runtime.events.drain(..trim);
         }
         runtime.occupancy_count = occupancy_count;
-        if count_changed {
-            self.persist_count(occupancy_count);
-        }
         runtime.packets += packet_count;
         runtime.decoded_points += decoded_point_count;
         runtime.last_update_ms = now_ms;
+        drop(runtime);
+
+        if count_changed {
+            self.persist_count(occupancy_count);
+        }
     }
 
     pub fn replace_config(&self, config: AppConfig) -> anyhow::Result<()> {
@@ -407,7 +419,16 @@ impl AppState {
                 return;
             };
             match recorder.write_packet(packet) {
-                Ok(()) => Ok(recorder.status()),
+                Ok(()) => {
+                    let status = recorder.status();
+                    // Packets arrive thousands of times per second; only
+                    // refresh the shared runtime status occasionally so the
+                    // serial thread doesn't fight over the runtime lock.
+                    if status.packets % 200 != 0 {
+                        return;
+                    }
+                    Ok(status)
+                }
                 Err(err) => {
                     let status = recorder.status();
                     let message = format!("failed to write recording packet: {err}");
