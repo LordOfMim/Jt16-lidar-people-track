@@ -10,7 +10,7 @@ use tracing::{debug, error, info, warn};
 use crate::app::{now_ms, AppState};
 use crate::config::SourceKind;
 use crate::geometry::LidarPoint;
-use crate::jt16::{parse_point_packet, scan_raw_point_packets};
+use crate::jt16::{scan_raw_point_packets, FrameAssembler};
 use crate::recording;
 
 /// Upper bound on points buffered for a single live frame. If processing ever
@@ -91,9 +91,8 @@ fn replay_loop(
         let mut previous_t = first_t;
         let mut idx = 0;
         let mut frame_start_t = first_t;
-        let frame_seconds = frame_ms.max(1) as f64 / 1000.0;
-        let mut pending = Vec::new();
-        let mut packet_count = 0_u64;
+        let fallback_seconds = fallback_flush_interval(frame_ms).as_secs_f64();
+        let mut assembler = FrameAssembler::new();
 
         while idx < packets.len() {
             if !state.source_is_current(generation) {
@@ -123,8 +122,7 @@ fn replay_loop(
                     .unwrap_or_else(|| packets.len().saturating_sub(1));
                 previous_t = packets[idx].t;
                 frame_start_t = packets[idx].t;
-                pending.clear();
-                packet_count = 0;
+                assembler.clear();
             }
 
             let record = &packets[idx];
@@ -134,25 +132,21 @@ fn replay_loop(
                 thread::sleep(Duration::from_secs_f64(delay));
             }
 
-            let points = parse_point_packet(&record.packet, min_distance_m);
             state.record_packet(&record.packet);
-            if !points.is_empty() {
-                pending.extend(points);
-                packet_count += 1;
-            }
-
-            if record.t - frame_start_t >= frame_seconds && !pending.is_empty() {
-                let points = std::mem::take(&mut pending);
-                state.ingest_points(points, packet_count, now_ms());
-                packet_count = 0;
+            if let Some(frame) = assembler.push(&record.packet, min_distance_m) {
+                state.ingest_points(frame.points, frame.packet_count, now_ms());
+                frame_start_t = record.t;
+            } else if record.t - frame_start_t >= fallback_seconds && !assembler.is_empty() {
+                let frame = assembler.take_frame();
+                state.ingest_points(frame.points, frame.packet_count, now_ms());
                 frame_start_t = record.t;
             }
             idx += 1;
         }
 
-        if !pending.is_empty() {
-            let points = std::mem::take(&mut pending);
-            state.ingest_points(points, packet_count, now_ms());
+        if !assembler.is_empty() {
+            let frame = assembler.take_frame();
+            state.ingest_points(frame.points, frame.packet_count, now_ms());
         }
 
         if !loop_replay {
@@ -316,8 +310,10 @@ fn read_serial_stream(
 ) -> anyhow::Result<()> {
     let mut raw = [0_u8; 65_536];
     let mut buf = Vec::new();
-    let mut pending = Vec::new();
-    let mut packet_count = 0_u64;
+    let mut assembler = FrameAssembler::new();
+    // Frames are cut on full rotations; the timer only flushes if azimuth
+    // wrap detection ever stalls, so the UI cannot go fully dark.
+    let fallback_flush = fallback_flush_interval(frame_ms);
     let mut last_flush = Instant::now();
     let mut last_data = Instant::now();
 
@@ -332,16 +328,16 @@ fn read_serial_stream(
                 buf.extend_from_slice(&raw[..n]);
                 for packet in scan_raw_point_packets(&mut buf) {
                     state.record_packet(&packet);
-                    let points = parse_point_packet(&packet, min_distance_m);
-                    if !points.is_empty() {
-                        pending.extend(points);
-                        packet_count += 1;
+                    if let Some(frame) = assembler.push(&packet, min_distance_m) {
+                        slot.publish(Frame {
+                            points: frame.points,
+                            packet_count: frame.packet_count,
+                            at_ms: now_ms(),
+                        });
+                        last_flush = Instant::now();
                     }
                 }
-                if pending.len() > MAX_PENDING_POINTS {
-                    let excess = pending.len() - MAX_PENDING_POINTS;
-                    pending.drain(..excess);
-                }
+                assembler.enforce_point_cap(MAX_PENDING_POINTS);
             }
             Ok(_) => {
                 if last_data.elapsed() >= SERIAL_STARVATION_TIMEOUT {
@@ -359,16 +355,23 @@ fn read_serial_stream(
             Err(err) => return Err(err.into()),
         }
 
-        if last_flush.elapsed() >= Duration::from_millis(frame_ms.max(1)) && !pending.is_empty() {
+        if last_flush.elapsed() >= fallback_flush && !assembler.is_empty() {
+            let frame = assembler.take_frame();
             slot.publish(Frame {
-                points: std::mem::take(&mut pending),
-                packet_count,
+                points: frame.points,
+                packet_count: frame.packet_count,
                 at_ms: now_ms(),
             });
-            packet_count = 0;
             last_flush = Instant::now();
         }
     }
+}
+
+/// Safety-net flush interval for when no rotation boundary is detected.
+/// Generous on purpose: a full sweep must fit inside it even for slow spin
+/// rates, otherwise frames would be cut mid-rotation again.
+fn fallback_flush_interval(frame_ms: u64) -> Duration {
+    Duration::from_millis((frame_ms.max(1) * 4).max(1_000))
 }
 
 fn sleep_while_current(state: &AppState, generation: u64, duration: Duration) {

@@ -62,6 +62,87 @@ pub fn parse_point_packet(packet: &[u8], min_distance_m: f32) -> Vec<LidarPoint>
     points
 }
 
+/// One full-rotation frame assembled from consecutive point packets.
+pub struct AssembledFrame {
+    pub points: Vec<LidarPoint>,
+    pub packet_count: u64,
+}
+
+/// Groups packets into full 360° sweeps by watching the azimuth wrap back past
+/// zero. Time-sliced framing splits a sweep into partial views of the room
+/// whenever the rotation is slower than the slice, which makes the live view
+/// flicker between halves of the room and breaks track association.
+#[derive(Default)]
+pub struct FrameAssembler {
+    points: Vec<LidarPoint>,
+    packet_count: u64,
+    last_azimuth_raw: Option<u16>,
+}
+
+impl FrameAssembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one raw packet. Returns the completed sweep when this packet
+    /// starts a new rotation.
+    pub fn push(&mut self, packet: &[u8], min_distance_m: f32) -> Option<AssembledFrame> {
+        let azimuth_raw = packet_azimuth_raw(packet)?;
+        // A drop of more than 180° means the sweep passed 0°, while small
+        // backward jitter does not end a frame.
+        let wrapped = self
+            .last_azimuth_raw
+            .is_some_and(|previous| previous as i32 - azimuth_raw as i32 > 18_000);
+        self.last_azimuth_raw = Some(azimuth_raw);
+
+        let completed = if wrapped && !self.is_empty() {
+            Some(self.take_frame())
+        } else {
+            None
+        };
+
+        let points = parse_point_packet(packet, min_distance_m);
+        if !points.is_empty() {
+            self.points.extend(points);
+            self.packet_count += 1;
+        }
+
+        completed
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    pub fn take_frame(&mut self) -> AssembledFrame {
+        AssembledFrame {
+            points: std::mem::take(&mut self.points),
+            packet_count: std::mem::replace(&mut self.packet_count, 0),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.points.clear();
+        self.packet_count = 0;
+        self.last_azimuth_raw = None;
+    }
+
+    /// Drop the oldest points if a stalled consumer let the frame grow.
+    pub fn enforce_point_cap(&mut self, max_points: usize) {
+        if self.points.len() > max_points {
+            let excess = self.points.len() - max_points;
+            self.points.drain(..excess);
+        }
+    }
+}
+
+pub fn packet_azimuth_raw(packet: &[u8]) -> Option<u16> {
+    if packet.len() != POINT_PACKET_LEN || packet[..6] != POINT_PREHEADER {
+        return None;
+    }
+    Some(u16::from_le_bytes([packet[16], packet[17]]))
+}
+
 pub fn scan_raw_point_packets(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     let mut cursor = 0;
@@ -122,6 +203,54 @@ mod tests {
         let mut packet = vec![0_u8; POINT_PACKET_LEN];
         packet[..6].copy_from_slice(&POINT_PREHEADER);
         packet
+    }
+
+    fn packet_with_azimuth(azimuth_raw: u16) -> Vec<u8> {
+        let mut packet = raw_packet();
+        packet[16..18].copy_from_slice(&azimuth_raw.to_le_bytes());
+        // One valid 4 m return on the first channel.
+        packet[18..20].copy_from_slice(&1_000_u16.to_le_bytes());
+        packet[20] = 50;
+        packet
+    }
+
+    #[test]
+    fn assembler_completes_frame_on_azimuth_wrap() {
+        let mut assembler = FrameAssembler::new();
+
+        for azimuth in [0_u16, 9_000, 18_000, 27_000, 35_900] {
+            assert!(assembler.push(&packet_with_azimuth(azimuth), 0.2).is_none());
+        }
+
+        let frame = assembler
+            .push(&packet_with_azimuth(100), 0.2)
+            .expect("wrap completes the sweep");
+        assert_eq!(frame.packet_count, 5);
+        assert_eq!(frame.points.len(), 5);
+        // The wrapping packet starts the next sweep.
+        assert!(!assembler.is_empty());
+    }
+
+    #[test]
+    fn assembler_ignores_small_backward_jitter() {
+        let mut assembler = FrameAssembler::new();
+
+        assert!(assembler.push(&packet_with_azimuth(9_000), 0.2).is_none());
+        assert!(assembler.push(&packet_with_azimuth(8_990), 0.2).is_none());
+        assert!(!assembler.is_empty());
+    }
+
+    #[test]
+    fn assembler_point_cap_drops_oldest() {
+        let mut assembler = FrameAssembler::new();
+        for azimuth in [0_u16, 100, 200, 300] {
+            assembler.push(&packet_with_azimuth(azimuth), 0.2);
+        }
+
+        assembler.enforce_point_cap(2);
+
+        let frame = assembler.take_frame();
+        assert_eq!(frame.points.len(), 2);
     }
 
     #[test]

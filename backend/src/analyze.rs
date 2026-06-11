@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::app::AppState;
 use crate::config::AppConfig;
-use crate::jt16::parse_point_packet;
+use crate::jt16::FrameAssembler;
 use crate::recording;
 use crate::tracker::TrackingDiagnostics;
 
@@ -42,7 +42,9 @@ fn run_analysis(cfg: AppConfig, config_path: PathBuf, recording_path: &Path) -> 
     let first_t = records.first().map(|record| record.t).unwrap_or_default();
     let last_t = records.last().map(|record| record.t).unwrap_or(first_t);
     let recording_duration_s = (last_t - first_t).max(0.0);
-    let frame_seconds = cfg.sensor.frame_ms.max(1) as f64 / 1000.0;
+    // Match the live pipeline: frames are full rotations, the timer is only a
+    // fallback when azimuth wrap detection stalls.
+    let fallback_seconds = ((cfg.sensor.frame_ms.max(1) * 4).max(1_000)) as f64 / 1000.0;
     let min_distance_m = cfg.sensor.min_distance_m;
     let count_path = temporary_count_state_path();
     let state = AppState::with_count_state_path(cfg, config_path, count_path.clone());
@@ -50,31 +52,30 @@ fn run_analysis(cfg: AppConfig, config_path: PathBuf, recording_path: &Path) -> 
 
     let started = Instant::now();
     let mut frame_start_t = first_t;
-    let mut pending = Vec::new();
-    let mut packet_count = 0_u64;
+    let mut assembler = FrameAssembler::new();
     let mut frames = 0_u64;
 
     for record in &records {
-        let points = parse_point_packet(&record.packet, min_distance_m);
-        if !points.is_empty() {
-            pending.extend(points);
-            packet_count += 1;
-        }
+        let completed = assembler.push(&record.packet, min_distance_m).or_else(|| {
+            if record.t - frame_start_t >= fallback_seconds && !assembler.is_empty() {
+                Some(assembler.take_frame())
+            } else {
+                None
+            }
+        });
 
-        if record.t - frame_start_t >= frame_seconds && !pending.is_empty() {
-            let points = std::mem::take(&mut pending);
+        if let Some(frame) = completed {
             let now_ms = ((record.t - first_t).max(0.0) * 1000.0) as u64;
-            state.ingest_points(points, packet_count, now_ms);
-            packet_count = 0;
+            state.ingest_points(frame.points, frame.packet_count, now_ms);
             frame_start_t = record.t;
             frames += 1;
         }
     }
 
-    if !pending.is_empty() {
-        let points = std::mem::take(&mut pending);
+    if !assembler.is_empty() {
+        let frame = assembler.take_frame();
         let now_ms = (recording_duration_s * 1000.0) as u64;
-        state.ingest_points(points, packet_count, now_ms);
+        state.ingest_points(frame.points, frame.packet_count, now_ms);
         frames += 1;
     }
 
