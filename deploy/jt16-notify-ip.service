@@ -1,0 +1,14 @@
+[Unit]
+Description=JT16 boot notification (Telegram IP announce)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/jt16-counter.env
+ExecStart=/usr/local/bin/jt16-notify-ip.sh
+# Don't block boot or fail the boot target if Telegram is unreachable.
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

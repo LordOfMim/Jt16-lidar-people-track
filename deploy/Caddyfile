@@ -1,0 +1,26 @@
+# JT16 Counter — reverse proxy + login (Basic-Auth) for the diagnostics UI.
+#
+# The backend binds 127.0.0.1:8080 (see config "web.host"), so it is only
+# reachable through this proxy. This proxy should only be reached over Tailscale.
+#
+# SETUP (edit the 3 placeholders below):
+#   1. Replace JETSON.YOUR-TAILNET.ts.net with your device's MagicDNS name
+#      (run `tailscale status` / check the admin console).
+#   2. Replace USERNAME with your login name.
+#   3. Replace the bcrypt HASH: run `caddy hash-password` and paste the output.
+#   Then: sudo systemctl reload caddy
+
+# Plain HTTP over the (already-encrypted) Tailscale tunnel.
+http://JETSON.YOUR-TAILNET.ts.net {
+	basic_auth {
+		USERNAME $2a$14$REPLACE_WITH_BCRYPT_HASH_FROM_caddy_hash_password
+	}
+
+	reverse_proxy 127.0.0.1:8080
+
+	# --- Optional HTTPS (browser lock icon) -------------------------------
+	# 1) Provision a cert:  sudo tailscale cert JETSON.YOUR-TAILNET.ts.net
+	# 2) Change the site address above to  https://JETSON.YOUR-TAILNET.ts.net
+	# 3) Uncomment the tls line below (paths from the tailscale cert output):
+	# tls /var/lib/tailscale/certs/JETSON.YOUR-TAILNET.ts.net.crt /var/lib/tailscale/certs/JETSON.YOUR-TAILNET.ts.net.key
+}

@@ -25,9 +25,18 @@ if [[ ! -f /etc/jt16-counter.env ]]; then
 fi
 
 sudo install -m 0644 deploy/jt16-counter.service /etc/systemd/system/jt16-counter.service
+
+# Telegram boot-IP notifier (oneshot, independent of the main service).
+sudo install -m 0755 deploy/jt16-notify-ip.sh /usr/local/bin/jt16-notify-ip.sh
+sudo install -m 0644 deploy/jt16-notify-ip.service /etc/systemd/system/jt16-notify-ip.service
+
 sudo systemctl daemon-reload
 sudo systemctl enable jt16-counter.service
+sudo systemctl enable jt16-notify-ip.service
 
 echo "Installed JT16 counter to $APP_HOME"
-echo "Edit /etc/jt16-counter.env and $APP_HOME/config/default.json, then run:"
+echo "Edit /etc/jt16-counter.env (incl. TELEGRAM_TOKEN/TELEGRAM_CHAT_ID) and"
+echo "$APP_HOME/config/default.json (incl. the reporting block), then run:"
 echo "  sudo systemctl restart jt16-counter"
+echo "Next, make the box production-ready (headless, restart policy, caddy):"
+echo "  sudo bash deploy/setup-production.sh --status"

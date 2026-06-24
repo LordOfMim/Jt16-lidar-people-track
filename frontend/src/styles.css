@@ -948,3 +948,120 @@ canvas:focus-visible {
     order: 3;
   }
 }
+
+/* ---- 3-tab navigation + production dashboard ---- */
+.app-tabs {
+  display: grid;
+  gap: 6px;
+  margin: 14px 0;
+}
+
+.app-tabs button {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.app-tabs button:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.app-tabs button.active {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  border-color: var(--accent);
+  color: #061114;
+  font-weight: 600;
+}
+
+.dashboard-tab {
+  display: grid;
+  gap: 18px;
+}
+
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+}
+
+.kpi {
+  display: grid;
+  gap: 10px;
+  padding: 28px 24px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--surface-strong), var(--surface-soft));
+}
+
+.kpi span {
+  color: var(--muted);
+  font-size: 14px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.kpi strong {
+  font-size: 56px;
+  line-height: 1;
+  color: var(--text);
+}
+
+.kpi.primary {
+  border-color: var(--accent);
+}
+
+.kpi.primary strong {
+  color: var(--accent);
+}
+
+.dashboard-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 24px;
+  padding: 18px 20px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.dashboard-meta .source-error,
+.dashboard-meta .muted {
+  grid-column: 1 / -1;
+}
+
+.reporting-editor {
+  display: grid;
+  gap: 10px;
+}
+
+.reporting-editor label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.reporting-editor input {
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  padding: 9px 10px;
+  border-radius: 6px;
+}
+
+@media (max-width: 720px) {
+  .kpi-grid,
+  .dashboard-meta {
+    grid-template-columns: 1fr;
+  }
+  .kpi strong {
+    font-size: 44px;
+  }
+}

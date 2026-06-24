@@ -56,6 +56,26 @@ type RuntimeSnapshot = {
   tracking_diagnostics: TrackingDiagnostics;
 };
 
+type Counts = {
+  occupancy: number;
+  entries_today: number;
+  exits_today: number;
+  last_upload_ms: number;
+  last_upload_ok: boolean;
+  reporting_enabled: boolean;
+  source_mode: string;
+  source_error: string | null;
+};
+
+type ReportingConfig = {
+  enabled: boolean;
+  url: string;
+  api_key: string;
+  device_id: string;
+  interval_minutes: number;
+  timezone: string;
+};
+
 type Zone = {
   id: string;
   name: string;
@@ -102,6 +122,7 @@ type Config = {
   calibration: { room_snapshot: Point[] };
   zones: Zone[];
   counters: Counter[];
+  reporting: ReportingConfig;
 };
 
 type MaskConfig = Config["mask"];
@@ -168,15 +189,59 @@ function App() {
   const [recordingPath, setRecordingPath] = useState("recordings/doorway.jt16.jsonl.gz");
   const [analysis, setAnalysis] = useState<ReplayAnalysis | null>(null);
   const [analysisRunning, setAnalysisRunning] = useState(false);
+  const [tab, setTab] = useState<"dashboard" | "diagnostics" | "config">("dashboard");
+  const [counts, setCounts] = useState<Counts | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Load the config once on mount (used by Diagnostics + Configuration tabs).
   useEffect(() => {
     let cancelled = false;
-    let configLoaded = false;
-    let lastStatusText = "";
+    (async () => {
+      try {
+        const res = await fetch("/api/config");
+        if (!cancelled && res.ok) {
+          const next = await res.json();
+          setConfig(next);
+          setConfigText(JSON.stringify(next, null, 2));
+        }
+      } catch {
+        if (!cancelled) setNotice("Backend connection lost");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
+  // Lightweight counts poll (always on) — the clean dashboard headline. This
+  // does NOT pull the point cloud, so the UI no longer flickers with raw dots.
+  useEffect(() => {
+    let cancelled = false;
     async function poll() {
-      // Abort hung requests so one stalled fetch can never stop live updates.
+      const controller = new AbortController();
+      const abortTimer = window.setTimeout(() => controller.abort(), 4000);
+      try {
+        const res = await fetch("/api/counts", { signal: controller.signal });
+        if (!cancelled && res.ok) setCounts(await res.json());
+      } catch {
+        /* a missed dashboard tick is harmless */
+      } finally {
+        window.clearTimeout(abortTimer);
+        if (!cancelled) window.setTimeout(poll, 2000);
+      }
+    }
+    poll();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Heavy live snapshot poll (point cloud + tracks) only while Diagnostics is open.
+  useEffect(() => {
+    if (tab !== "diagnostics") return;
+    let cancelled = false;
+    let lastStatusText = "";
+    async function poll() {
       const controller = new AbortController();
       const abortTimer = window.setTimeout(() => controller.abort(), 4000);
       try {
@@ -188,15 +253,6 @@ function App() {
             setSnapshot(JSON.parse(text));
           }
         }
-        if (!configLoaded) {
-          const configRes = await fetch("/api/config", { signal: controller.signal });
-          if (!cancelled && configRes.ok) {
-            const nextConfig = await configRes.json();
-            configLoaded = true;
-            setConfig(nextConfig);
-            setConfigText(JSON.stringify(nextConfig, null, 2));
-          }
-        }
       } catch {
         if (!cancelled) setNotice("Backend connection lost");
       } finally {
@@ -204,12 +260,11 @@ function App() {
         if (!cancelled) window.setTimeout(poll, 250);
       }
     }
-
     poll();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [tab]);
 
   async function captureMask() {
     const res = await fetch("/api/mask/capture", { method: "POST" });
@@ -562,6 +617,20 @@ function App() {
     );
   }
 
+  async function updateReporting(patch: Partial<ReportingConfig>) {
+    if (!config) return;
+    await persistConfig(
+      {
+        ...config,
+        reporting: {
+          ...config.reporting,
+          ...patch,
+        },
+      },
+      "Reporting config saved",
+    );
+  }
+
   const activeZone = useMemo(
     () => config?.zones.find((zone) => zone.id === selectedZone) ?? null,
     [config, selectedZone],
@@ -590,18 +659,23 @@ function App() {
             <small>Edge occupancy</small>
           </div>
         </div>
+        <nav className="app-tabs" aria-label="Views">
+          <button className={tab === "dashboard" ? "active" : ""} onClick={() => setTab("dashboard")}>Dashboard</button>
+          <button className={tab === "diagnostics" ? "active" : ""} onClick={() => setTab("diagnostics")}>Diagnostics</button>
+          <button className={tab === "config" ? "active" : ""} onClick={() => setTab("config")}>Configuration</button>
+        </nav>
         <div className="sidebar-status">
           <div>
             <span>Source</span>
-            <strong>{snapshot.mode}</strong>
+            <strong>{counts?.source_mode ?? snapshot.mode}</strong>
           </div>
           <div>
-            <span>Canvas</span>
-            <strong>{canvasMode === "room" ? "Room" : canvasMode === "frozen" ? "Frozen" : "Live"}</strong>
+            <span>Occupancy</span>
+            <strong>{counts?.occupancy ?? snapshot.occupancy_count}</strong>
           </div>
           <div>
-            <span>Room snapshot</span>
-            <strong>{roomSnapshot ? "Saved" : "Empty"}</strong>
+            <span>Upload</span>
+            <strong>{counts ? (counts.reporting_enabled ? (counts.last_upload_ms ? (counts.last_upload_ok ? "OK" : "Fail") : "Pending") : "Off") : "—"}</strong>
           </div>
         </div>
       </aside>
@@ -609,32 +683,70 @@ function App() {
       <main className="workspace">
         <header className="topbar">
           <div className="title-stack">
-            <h1>People Counting</h1>
-            <p>{snapshot.mode} source · {snapshot.source_done ? "done" : "running"}</p>
-            <div className="status-strip">
-              <span className={canvasMode === "live" ? "active" : ""}>Live canvas</span>
-              <span className={canvasMode === "frozen" ? "active" : ""}>Frozen frame</span>
-              <span className={canvasMode === "room" ? "active" : ""}>Room snapshot</span>
-              <span>{roomSnapshot ? `${roomSnapshot.points.length.toLocaleString()} room points` : "No room snapshot"}</span>
-            </div>
-            {snapshot.source_error && <p className="source-error">{snapshot.source_error}</p>}
+            <h1>{tab === "dashboard" ? "Live Occupancy" : tab === "diagnostics" ? "Diagnostics" : "Configuration"}</h1>
+            <p>{(counts?.source_mode ?? snapshot.mode)} source · {(counts?.source_error ?? snapshot.source_error) ? "error" : "running"}</p>
+            {counts?.source_error && <p className="source-error">{counts.source_error}</p>}
           </div>
           <div className="top-metrics" aria-label="Current count summary">
             <div>
               <span>Occupancy</span>
-              <strong>{snapshot.occupancy_count}</strong>
+              <strong>{counts?.occupancy ?? snapshot.occupancy_count}</strong>
             </div>
             <div>
-              <span>Tracks</span>
-              <strong>{snapshot.tracks.length}</strong>
+              <span>Entries today</span>
+              <strong>{(counts?.entries_today ?? 0).toLocaleString()}</strong>
             </div>
             <div>
-              <span>Packets</span>
-              <strong>{snapshot.packets.toLocaleString()}</strong>
+              <span>Exits today</span>
+              <strong>{(counts?.exits_today ?? 0).toLocaleString()}</strong>
             </div>
           </div>
         </header>
 
+        {tab === "dashboard" && (
+          <section className="dashboard-tab" aria-label="Occupancy dashboard">
+            <div className="kpi-grid">
+              <div className="kpi primary">
+                <span>Occupancy now</span>
+                <strong>{counts ? counts.occupancy : "—"}</strong>
+              </div>
+              <div className="kpi">
+                <span>Entries today</span>
+                <strong>{counts ? counts.entries_today.toLocaleString() : "—"}</strong>
+              </div>
+              <div className="kpi">
+                <span>Exits today</span>
+                <strong>{counts ? counts.exits_today.toLocaleString() : "—"}</strong>
+              </div>
+            </div>
+            <div className="dashboard-meta">
+              <Param label="Source" value={counts?.source_mode ?? "—"} />
+              <Param
+                label="Server upload"
+                value={
+                  counts
+                    ? counts.reporting_enabled
+                      ? counts.last_upload_ms
+                        ? counts.last_upload_ok
+                          ? "OK"
+                          : "Failed"
+                        : "Pending"
+                      : "Disabled"
+                    : "—"
+                }
+              />
+              <Param
+                label="Last upload"
+                value={counts?.last_upload_ms ? new Date(counts.last_upload_ms).toLocaleTimeString() : "Never"}
+              />
+              {counts?.source_error && <p className="source-error">{counts.source_error}</p>}
+              <p className="muted">Counts reset daily at local midnight. Open Diagnostics for the live sensor view.</p>
+            </div>
+          </section>
+        )}
+
+        {tab === "diagnostics" && (
+        <>
         <section className="command-bar" aria-label="Primary controls">
           <div className="actions">
             <div className="action-group">
@@ -788,7 +900,10 @@ function App() {
             </div>
           </aside>
         </section>
+        </>
+        )}
 
+        {tab === "config" && (
         <section className="lower-grid">
           <div className="tool-panel">
             <div className="panel-title">
@@ -1141,6 +1256,63 @@ function App() {
             )}
           </div>
 
+          <div className="tool-panel">
+            <div className="panel-title">
+              <h2>Server Reporting</h2>
+            </div>
+            {config && (
+              <div className="reporting-editor">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={config.reporting.enabled}
+                    onChange={(event) => updateReporting({ enabled: event.target.checked })}
+                  />
+                  Enabled (upload entries/exits to server)
+                </label>
+                <label>
+                  Server URL
+                  <input
+                    value={config.reporting.url}
+                    onChange={(event) => updateReporting({ url: event.target.value })}
+                  />
+                </label>
+                <label>
+                  API key (Bearer)
+                  <input
+                    type="password"
+                    value={config.reporting.api_key}
+                    onChange={(event) => updateReporting({ api_key: event.target.value })}
+                  />
+                </label>
+                <label>
+                  Device ID
+                  <input
+                    value={config.reporting.device_id}
+                    onChange={(event) => updateReporting({ device_id: event.target.value })}
+                  />
+                </label>
+                <label>
+                  Upload interval (minutes)
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={config.reporting.interval_minutes}
+                    onChange={(event) => updateReporting({ interval_minutes: Number(event.target.value) })}
+                  />
+                </label>
+                <label>
+                  Timezone (IANA, used for midnight reset)
+                  <input
+                    value={config.reporting.timezone}
+                    onChange={(event) => updateReporting({ timezone: event.target.value })}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
           <div className="tool-panel config-panel">
             <div className="panel-title">
               <h2>Config JSON</h2>
@@ -1154,6 +1326,7 @@ function App() {
             <textarea value={configText} onChange={(event) => setConfigText(event.target.value)} spellCheck={false} />
           </div>
         </section>
+        )}
 
         {notice && <div className="toast" role="status" aria-live="polite">{notice}</div>}
       </main>

@@ -9,9 +9,17 @@
     "baud": 3000000
   },
   "web": {
-    "host": "0.0.0.0",
+    "host": "127.0.0.1",
     "port": 8080,
     "static_dir": "frontend/dist"
+  },
+  "reporting": {
+    "enabled": false,
+    "url": "https://your-server.example/api/v1/ingest/jetson/occupancy",
+    "api_key": "",
+    "device_id": "jetson-orin-01",
+    "interval_minutes": 30,
+    "timezone": "Europe/Berlin"
   },
   "sensor": {
     "min_distance_m": 0.2,

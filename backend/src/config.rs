@@ -19,6 +19,33 @@ pub struct AppConfig {
     pub calibration: CalibrationConfig,
     pub zones: Vec<ZoneConfig>,
     pub counters: Vec<CounterConfig>,
+    #[serde(default)]
+    pub reporting: ReportingConfig,
+}
+
+/// Periodic upload of entry/exit deltas to the central server, plus the
+/// timezone used for the local-midnight daily reset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportingConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub api_key: String,
+    pub device_id: String,
+    pub interval_minutes: u64,
+    pub timezone: String,
+}
+
+impl Default for ReportingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            api_key: String::new(),
+            device_id: String::new(),
+            interval_minutes: 30,
+            timezone: "Europe/Berlin".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +256,25 @@ impl AppConfig {
                 bail!("zone {} polygon area must be > 0", zone.id);
             }
         }
+        if self.reporting.timezone.trim().is_empty()
+            || self.reporting.timezone.parse::<chrono_tz::Tz>().is_err()
+        {
+            bail!("reporting.timezone must be a valid IANA timezone (e.g. Europe/Berlin)");
+        }
+        if self.reporting.enabled {
+            if self.reporting.url.trim().is_empty() {
+                bail!("reporting.url must not be empty when reporting is enabled");
+            }
+            if self.reporting.api_key.trim().is_empty() {
+                bail!("reporting.api_key must not be empty when reporting is enabled");
+            }
+            if self.reporting.device_id.trim().is_empty() {
+                bail!("reporting.device_id must not be empty when reporting is enabled");
+            }
+            if self.reporting.interval_minutes == 0 {
+                bail!("reporting.interval_minutes must be > 0 when reporting is enabled");
+            }
+        }
         let mut counter_ids = std::collections::HashSet::new();
         for counter in &self.counters {
             if counter.id.trim().is_empty() {
@@ -334,6 +380,7 @@ mod tests {
                 sequence: vec!["a".to_string(), "b".to_string()],
                 delta: 1,
             }],
+            reporting: ReportingConfig::default(),
         }
     }
 

@@ -19,13 +19,49 @@ pub struct AppState {
     pub config_path: PathBuf,
     count_state_path: PathBuf,
     event_log_path: PathBuf,
+    daily_archive_path: PathBuf,
     pub config: Arc<RwLock<AppConfig>>,
     runtime: Arc<RwLock<RuntimeSnapshot>>,
+    accounting: Arc<Mutex<Accounting>>,
+    upload: Arc<RwLock<UploadInfo>>,
     latest_mask_source_points: Arc<RwLock<Vec<LidarPoint>>>,
     source_generation: Arc<AtomicU64>,
     recorder: Arc<Mutex<Option<PacketRecorder>>>,
     engine: Arc<Mutex<ProcessingEngine>>,
     playback: Arc<Mutex<PlaybackControl>>,
+}
+
+/// Entry/exit tallies. `daily_*` reset at local midnight; `interval_*` reset
+/// after a successful upload. All persisted alongside the occupancy count so a
+/// restart never loses or re-sends counts.
+#[derive(Debug, Clone, Default)]
+struct Accounting {
+    daily_entries: u64,
+    daily_exits: u64,
+    interval_entries: u64,
+    interval_exits: u64,
+    /// Local date (YYYY-MM-DD) the daily tallies belong to.
+    day: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UploadInfo {
+    last_upload_ms: u64,
+    last_upload_ok: bool,
+}
+
+/// Lightweight summary for the production dashboard (`GET /api/counts`) — avoids
+/// shipping the full point cloud just to render the headline numbers.
+#[derive(Debug, Clone, Serialize)]
+pub struct CountsSummary {
+    pub occupancy: i32,
+    pub entries_today: u64,
+    pub exits_today: u64,
+    pub last_upload_ms: u64,
+    pub last_upload_ok: bool,
+    pub reporting_enabled: bool,
+    pub source_mode: String,
+    pub source_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +104,19 @@ impl AppState {
     }
 
     pub(crate) fn with_count_state_path(config: AppConfig, config_path: PathBuf, count_state_path: PathBuf) -> Self {
-        let initial_count = load_count_state(&count_state_path).unwrap_or(0);
+        let persisted = load_count_state_full(&count_state_path).unwrap_or_default();
+        let initial_count = persisted.occupancy_count;
+        let accounting = Accounting {
+            daily_entries: persisted.daily_entries,
+            daily_exits: persisted.daily_exits,
+            interval_entries: persisted.interval_entries,
+            interval_exits: persisted.interval_exits,
+            day: persisted.day,
+        };
+        let daily_archive_path = count_state_path
+            .parent()
+            .map(|parent| parent.join("daily_counts.jsonl"))
+            .unwrap_or_else(|| PathBuf::from("daily_counts.jsonl"));
         let event_log_path = count_state_path.with_extension("events.jsonl");
         let initial_event_count = load_count_events(&event_log_path)
             .map(|events| events.len() as u64)
@@ -92,7 +140,10 @@ impl AppState {
             config_path,
             count_state_path,
             event_log_path,
+            daily_archive_path,
             config: Arc::new(RwLock::new(config)),
+            accounting: Arc::new(Mutex::new(accounting)),
+            upload: Arc::new(RwLock::new(UploadInfo::default())),
             latest_mask_source_points: Arc::new(RwLock::new(Vec::new())),
             source_generation: Arc::new(AtomicU64::new(0)),
             recorder: Arc::new(Mutex::new(None)),
@@ -220,6 +271,23 @@ impl AppState {
         drop(engine);
 
         if count_changed {
+            // Real counter events are entries (delta > 0) or exits (delta < 0).
+            // Accumulate both the daily tallies and the per-upload-interval
+            // deltas; manual count overrides are excluded (they don't pass here).
+            let mut acc = self.accounting.lock().expect("accounting lock");
+            for event in &events {
+                if event.delta > 0 {
+                    let n = event.delta as u64;
+                    acc.daily_entries += n;
+                    acc.interval_entries += n;
+                } else if event.delta < 0 {
+                    let n = event.delta.unsigned_abs() as u64;
+                    acc.daily_exits += n;
+                    acc.interval_exits += n;
+                }
+            }
+            drop(acc);
+
             let appended_events = self.append_count_events(&events);
             if appended_events > 0 {
                 self.increment_count_events_total(appended_events as u64);
@@ -242,7 +310,7 @@ impl AppState {
         drop(runtime);
 
         if count_changed {
-            self.persist_count(occupancy_count);
+            self.persist_state(occupancy_count);
         }
     }
 
@@ -339,7 +407,7 @@ impl AppState {
             runtime.events.drain(..trim);
         }
         drop(runtime);
-        self.persist_count(count);
+        self.persist_state(count);
     }
 
     pub fn event_log(&self) -> anyhow::Result<Vec<CountEvent>> {
@@ -486,7 +554,7 @@ impl AppState {
         self.playback.lock().expect("playback lock").seek_to_s.take()
     }
 
-    fn persist_count(&self, count: i32) {
+    fn persist_state(&self, count: i32) {
         if let Some(parent) = self.count_state_path.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
                 warn!(?err, "failed to create count state directory");
@@ -494,7 +562,15 @@ impl AppState {
             }
         }
 
-        let state = CountState { occupancy_count: count };
+        let acc = self.accounting.lock().expect("accounting lock").clone();
+        let state = CountState {
+            occupancy_count: count,
+            daily_entries: acc.daily_entries,
+            daily_exits: acc.daily_exits,
+            interval_entries: acc.interval_entries,
+            interval_exits: acc.interval_exits,
+            day: acc.day,
+        };
         match serde_json::to_string_pretty(&state) {
             Ok(raw) => {
                 if let Err(err) = fs::write(&self.count_state_path, raw) {
@@ -503,6 +579,138 @@ impl AppState {
             }
             Err(err) => warn!(?err, "failed to serialize count state"),
         }
+    }
+
+    fn current_occupancy(&self) -> i32 {
+        self.runtime.read().expect("runtime lock").occupancy_count
+    }
+
+    /// Snapshot for the production dashboard.
+    pub fn counts_summary(&self) -> CountsSummary {
+        let (occupancy, source_mode, source_error) = {
+            let runtime = self.runtime.read().expect("runtime lock");
+            (runtime.occupancy_count, runtime.mode.clone(), runtime.source_error.clone())
+        };
+        let acc = self.accounting.lock().expect("accounting lock").clone();
+        let upload = self.upload.read().expect("upload lock").clone();
+        let reporting_enabled = self.config.read().expect("config lock").reporting.enabled;
+        CountsSummary {
+            occupancy,
+            entries_today: acc.daily_entries,
+            exits_today: acc.daily_exits,
+            last_upload_ms: upload.last_upload_ms,
+            last_upload_ok: upload.last_upload_ok,
+            reporting_enabled,
+            source_mode,
+            source_error,
+        }
+    }
+
+    /// Atomically read and clear the per-interval deltas (for an upload attempt).
+    pub fn take_interval_counts(&self) -> (u64, u64) {
+        let (entries, exits) = {
+            let mut acc = self.accounting.lock().expect("accounting lock");
+            let entries = acc.interval_entries;
+            let exits = acc.interval_exits;
+            acc.interval_entries = 0;
+            acc.interval_exits = 0;
+            (entries, exits)
+        };
+        self.persist_state(self.current_occupancy());
+        (entries, exits)
+    }
+
+    /// Put deltas back after a failed upload so they are retried next interval.
+    pub fn restore_interval_counts(&self, entries: u64, exits: u64) {
+        {
+            let mut acc = self.accounting.lock().expect("accounting lock");
+            acc.interval_entries += entries;
+            acc.interval_exits += exits;
+        }
+        self.persist_state(self.current_occupancy());
+    }
+
+    pub fn record_upload(&self, ok: bool, at_ms: u64) {
+        let mut upload = self.upload.write().expect("upload lock");
+        upload.last_upload_ms = at_ms;
+        upload.last_upload_ok = ok;
+    }
+
+    /// Stamp the current local date on the daily tallies if not yet set (called
+    /// once at startup so the first midnight archive is labelled correctly).
+    pub fn ensure_day(&self, today: &str) {
+        let mut acc = self.accounting.lock().expect("accounting lock");
+        if acc.day.is_empty() {
+            acc.day = today.to_string();
+        }
+    }
+
+    /// Local-midnight rollover: archive the closing day's totals, then reset
+    /// occupancy and the daily tallies to zero. Interval (upload) deltas are
+    /// left untouched — they belong to the upload cadence.
+    pub fn rollover_day(&self, new_day: &str) {
+        let (closing_day, entries, exits) = {
+            let acc = self.accounting.lock().expect("accounting lock");
+            (acc.day.clone(), acc.daily_entries, acc.daily_exits)
+        };
+        let label = if closing_day.is_empty() { new_day } else { closing_day.as_str() };
+        if let Err(err) = self.append_daily_archive(label, entries, exits) {
+            warn!(?err, "failed to archive daily counts");
+        }
+
+        let previous_occupancy = {
+            let mut engine = self.engine.lock().expect("engine lock");
+            let previous = engine.counter.count();
+            engine.counter.set_count(0);
+            previous
+        };
+        {
+            let mut acc = self.accounting.lock().expect("accounting lock");
+            acc.daily_entries = 0;
+            acc.daily_exits = 0;
+            acc.day = new_day.to_string();
+        }
+
+        let event = CountEvent {
+            track_id: 0,
+            counter_id: "daily_reset".to_string(),
+            delta: -previous_occupancy,
+            count_after: 0,
+            at_ms: now_ms(),
+            source: "reset".to_string(),
+        };
+        let appended_events = self.append_count_events(std::slice::from_ref(&event));
+        {
+            let mut runtime = self.runtime.write().expect("runtime lock");
+            runtime.occupancy_count = 0;
+            runtime.events.push(event);
+            if appended_events > 0 {
+                runtime.count_events_total += appended_events as u64;
+            }
+            if runtime.events.len() > 100 {
+                let trim = runtime.events.len() - 100;
+                runtime.events.drain(..trim);
+            }
+        }
+        self.persist_state(0);
+    }
+
+    fn append_daily_archive(&self, day: &str, entries: u64, exits: u64) -> anyhow::Result<()> {
+        if let Some(parent) = self.daily_archive_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.daily_archive_path)?;
+        let record = serde_json::json!({
+            "date": day,
+            "entries": entries,
+            "exits": exits,
+        });
+        serde_json::to_writer(&mut file, &record)?;
+        file.write_all(b"\n")?;
+        Ok(())
     }
 
     fn increment_count_events_total(&self, amount: u64) {
@@ -554,18 +762,32 @@ pub fn now_ms() -> u64 {
     now.as_millis() as u64
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct CountState {
     occupancy_count: i32,
+    #[serde(default)]
+    daily_entries: u64,
+    #[serde(default)]
+    daily_exits: u64,
+    #[serde(default)]
+    interval_entries: u64,
+    #[serde(default)]
+    interval_exits: u64,
+    #[serde(default)]
+    day: String,
 }
 
 pub(crate) fn load_count_state(path: &PathBuf) -> anyhow::Result<i32> {
+    Ok(load_count_state_full(path)?.occupancy_count)
+}
+
+fn load_count_state_full(path: &PathBuf) -> anyhow::Result<CountState> {
     if !path.exists() {
-        return Ok(0);
+        return Ok(CountState::default());
     }
     let raw = fs::read_to_string(path)?;
     let state: CountState = serde_json::from_str(&raw)?;
-    Ok(state.occupancy_count)
+    Ok(state)
 }
 
 pub(crate) fn load_count_events(path: &PathBuf) -> anyhow::Result<Vec<CountEvent>> {
@@ -595,8 +817,8 @@ mod tests {
 
     use super::*;
     use crate::config::{
-        AppConfig, CalibrationConfig, CounterConfig, MaskConfig, SensorConfig, SourceConfig, SourceKind,
-        TrackingAlgorithm, TrackingConfig, WebConfig, ZoneConfig,
+        AppConfig, CalibrationConfig, CounterConfig, MaskConfig, ReportingConfig, SensorConfig, SourceConfig,
+        SourceKind, TrackingAlgorithm, TrackingConfig, WebConfig, ZoneConfig,
     };
     use crate::geometry::{LidarPoint, Point2};
 
@@ -635,6 +857,74 @@ mod tests {
         assert_eq!(persisted_events[0].counter_id, "in");
         assert_eq!(persisted_events[0].count_after, 1);
         assert_eq!(persisted_events[0].source, "counter");
+    }
+
+    #[test]
+    fn daily_rollover_archives_totals_and_resets_everything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.json");
+        let count_path = dir.path().join("count_state.json");
+        let state = AppState::with_count_state_path(test_config(), config_path, count_path.clone());
+
+        // Drive one full B->C->D entry so occupancy and daily entries are > 0.
+        state.ingest_points(cluster_at(-2.5), 1, 100);
+        state.ingest_points(cluster_at(0.0), 1, 200);
+        state.ingest_points(cluster_at(2.5), 1, 300);
+        assert_eq!(state.snapshot().occupancy_count, 1);
+        assert_eq!(state.accounting.lock().expect("accounting").daily_entries, 1);
+
+        state.ensure_day("2026-06-24");
+        state.rollover_day("2026-06-25");
+
+        // Occupancy and daily tallies are zeroed; the new day is stamped.
+        assert_eq!(state.snapshot().occupancy_count, 0);
+        {
+            let acc = state.accounting.lock().expect("accounting");
+            assert_eq!(acc.daily_entries, 0);
+            assert_eq!(acc.daily_exits, 0);
+            assert_eq!(acc.day, "2026-06-25");
+        }
+
+        // The reset is persisted so a restart doesn't resurrect the old count.
+        let persisted = load_count_state_full(&count_path).expect("persisted state");
+        assert_eq!(persisted.occupancy_count, 0);
+        assert_eq!(persisted.daily_entries, 0);
+
+        // The closing day's totals are appended to the archive.
+        let archive = fs::read_to_string(dir.path().join("daily_counts.jsonl")).expect("archive");
+        assert!(archive.contains("\"date\":\"2026-06-24\""), "archive: {archive}");
+        assert!(archive.contains("\"entries\":1"), "archive: {archive}");
+
+        // The rollover is recorded as an audit event.
+        let events = state.event_log().expect("event log");
+        assert!(events
+            .iter()
+            .any(|event| event.counter_id == "daily_reset" && event.source == "reset"));
+    }
+
+    #[test]
+    fn interval_counts_survive_take_and_restore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let count_path = dir.path().join("count_state.json");
+        let state = AppState::with_count_state_path(
+            test_config(),
+            dir.path().join("config.json"),
+            count_path.clone(),
+        );
+
+        state.ingest_points(cluster_at(-2.5), 1, 100);
+        state.ingest_points(cluster_at(0.0), 1, 200);
+        state.ingest_points(cluster_at(2.5), 1, 300);
+
+        // A failed upload takes the deltas then restores them; nothing is lost.
+        let (entries, exits) = state.take_interval_counts();
+        assert_eq!((entries, exits), (1, 0));
+        assert_eq!(state.take_interval_counts(), (0, 0));
+        state.restore_interval_counts(entries, exits);
+
+        let persisted = load_count_state_full(&count_path).expect("persisted state");
+        assert_eq!(persisted.interval_entries, 1);
+        assert_eq!(persisted.interval_exits, 0);
     }
 
     #[test]
@@ -1039,6 +1329,7 @@ mod tests {
                 sequence: vec!["B".to_string(), "C".to_string(), "D".to_string()],
                 delta: 1,
             }],
+            reporting: ReportingConfig::default(),
         }
     }
 
